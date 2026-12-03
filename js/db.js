@@ -289,9 +289,54 @@ const DB = (() => {
     } catch (e) {
       console.warn('[DB] Supabase unavailable, using LocalStorage fallback:', e.message || e);
       _useLocalStorage = true;
+      // A real project is configured but unreachable: say so, instead of letting people carry on
+      // in a copy that only exists in this browser. (Placeholder config is deliberate local use.)
+      if (!/placeholder URL/.test(String(e && e.message))) _showOfflineNotice();
       await _seedLocalStorageDefaults();
       _dbInitialized = true;
     }
+  }
+
+  // ---- Full-page notice while the server cannot be reached ----
+  // Blocks the page so nobody takes an assessment, or edits admin data, that would be saved only
+  // on this device. Attempts already saved here are counted, can be backed up to a file, and
+  // upload by themselves the next time the page loads with the server available.
+  function _showOfflineNotice() {
+    if (typeof document === 'undefined') return;
+    const show = () => {
+      if (document.getElementById('db-offline-notice')) return;
+      const waiting = _localGetAll('sessions');
+      const el = (tag, style, text) => { const n = document.createElement(tag); n.style.cssText = style; if (text) n.textContent = text; return n; };
+      const wrap = el('div', 'position:fixed;inset:0;z-index:2147483647;background:rgba(15,23,42,0.94);display:flex;align-items:center;justify-content:center;padding:1rem;overflow:auto');
+      wrap.id = 'db-offline-notice';
+      wrap.setAttribute('role', 'alertdialog');
+      const box = el('div', 'background:#fff;color:#1B2A3A;border-radius:12px;max-width:520px;width:100%;padding:1.6rem;font-family:Arial,Helvetica,sans-serif;line-height:1.55');
+      box.appendChild(el('h2', 'margin:0 0 0.6rem;font-size:1.25rem', 'We can’t reach the server'));
+      box.appendChild(el('p', 'margin:0 0 0.7rem;font-size:0.95rem', 'Please don’t take an assessment or change anything right now: it would be saved only on this device. Check your internet connection and try again. If it keeps happening, tell the Training and Development team.'));
+      if (waiting.length) {
+        box.appendChild(el('p', 'margin:0 0 0.7rem;font-size:0.95rem;background:#FFF3DC;border-radius:8px;padding:0.6rem 0.75rem', waiting.length + (waiting.length === 1 ? ' attempt is' : ' attempts are') + ' saved on this device and waiting to upload. Don’t clear your browser data. Open this page again on this device once the server is back.'));
+      }
+      const row = el('div', 'display:flex;gap:0.6rem;flex-wrap:wrap');
+      const retry = el('button', 'background:#0B6E75;color:#fff;border:0;border-radius:8px;padding:0.6rem 1.1rem;font-size:0.95rem;cursor:pointer', 'Try again');
+      retry.type = 'button';
+      retry.onclick = () => location.reload();
+      row.appendChild(retry);
+      if (waiting.length) {
+        const save = el('button', 'background:#fff;color:#0B6E75;border:1px solid #0B6E75;border-radius:8px;padding:0.6rem 1.1rem;font-size:0.95rem;cursor:pointer', 'Download a backup of my saved attempts');
+        save.type = 'button';
+        save.onclick = () => {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(new Blob([JSON.stringify(_localGetAll('sessions'), null, 2)], { type: 'application/json' }));
+          a.download = 'commassess-saved-attempts-' + new Date().toISOString().slice(0, 10) + '.json';
+          document.body.appendChild(a); a.click(); a.remove();
+        };
+        row.appendChild(save);
+      }
+      box.appendChild(row);
+      wrap.appendChild(box);
+      document.body.appendChild(wrap);
+    };
+    if (document.body) show(); else document.addEventListener('DOMContentLoaded', show);
   }
 
   // ---- Migrate data saved locally during outage back to Supabase ----
@@ -383,11 +428,20 @@ const DB = (() => {
               liveTopicKeys.add(key); // avoid re-inserting the same new title twice within this same run
             } else {
               const dbData = _toDB(store, item);
-              let error;
-              if (item.id) {
-                ({ error } = await _sb.from(store).upsert(dbData, { onConflict: 'id' }));
-              } else {
-                ({ error } = await _sb.from(store).insert(dbData));
+              // Offline placeholder ids ('local-xxxx') are not valid UUIDs, so Postgres rejects the whole
+              // row and a finished attempt stays stuck in this browser. Let Postgres give the row a real id,
+              // and drop links that only ever existed locally.
+              const isLocalId = v => typeof v === 'string' && v.startsWith('local-');
+              if (isLocalId(dbData.id)) delete dbData.id;
+              for (const col of ['trainee_id', 'topic_id']) if (isLocalId(dbData[col])) dbData[col] = null;
+              const write = row => row.id
+                ? _sb.from(store).upsert(row, { onConflict: 'id' })
+                : _sb.from(store).insert(row);
+              let { error } = await write(dbData);
+              // 23503: the trainee or topic this attempt points to is not in the database. Keep the attempt
+              // (it still carries the trainee name and topic title) rather than the link.
+              if (error && error.code === '23503' && store === 'sessions') {
+                ({ error } = await write({ ...dbData, trainee_id: null, topic_id: null }));
               }
               if (error) throw error;
             }
